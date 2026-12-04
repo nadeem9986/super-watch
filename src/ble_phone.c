@@ -27,6 +27,11 @@
 #endif
 
 void ble_store_config_init(void);
+#if CONFIG_IDF_TARGET_ESP32
+/* Arduino's esp32-hal-misc.c defines weak btInUse() returning false on ESP32;
+ * without overriding it, initArduino() frees BT controller RAM before NimBLE starts. */
+bool btInUse(void) { return true; }
+#endif
 static const ble_uuid128_t ANCS=BLE_UUID128_INIT(0xd0,0x00,0x2d,0x12,0x1e,0x4b,0x0f,0xa4,0x99,0x4e,0xce,0xb5,0x31,0xf4,0x05,0x79);
 static const ble_uuid128_t NS=BLE_UUID128_INIT(0xbd,0x1d,0xa2,0x99,0xe6,0x25,0x58,0x8c,0xd9,0x42,0x01,0x63,0x0d,0x12,0xbf,0x9f);
 static const ble_uuid128_t CP=BLE_UUID128_INIT(0xd9,0xd9,0xaa,0xfd,0xbd,0x9b,0x21,0x98,0xa8,0x49,0xe1,0x45,0xf3,0xd8,0xd1,0x69);
@@ -34,7 +39,7 @@ static const ble_uuid128_t DS=BLE_UUID128_INIT(0xfb,0x7b,0x7c,0xce,0x6a,0xb3,0x4
 static const ble_uuid16_t CTS=BLE_UUID16_INIT(0x1805), CT=BLE_UUID16_INIT(0x2a2b), CCCD=BLE_UUID16_INIT(0x2902);
 static portMUX_TYPE view_mux=portMUX_INITIALIZER_UNLOCKED;
 static struct { bool connected,secured,ready,paused; char text[32]; } view;
-static QueueHandle_t commands, notices, times;
+static QueueHandle_t commands, notices, times, buttons_q, robo_q;
 static SemaphoreHandle_t off_ack, host_done;
 enum {CMD_ON=1,CMD_OFF,CMD_RESET};
 static bool initialized, synced, enabled, clearing, busy, params_sent, slow_adv;
@@ -155,7 +160,7 @@ static int gap(struct ble_gap_event *e,void *arg) {
              * Do not mislabel an already lost radio link as pairing refusal. */
             status("LINK LOST DURING PAIR");
         }
-        else {status("PAIR FAILED - RESET?");ble_gap_terminate(conn,BLE_ERR_REM_USER_CONN_TERM);}
+        else {status("CONNECTED (NO BOND)");flags(true,false,false,false);}
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         if(e->disconnect.conn.conn_handle!=conn)break;
@@ -327,16 +332,83 @@ static void host_task(void *p) {
     (void)p;nimble_port_run();ble_npl_callout_deinit(&ticker);
     xSemaphoreGive(host_done);nimble_port_freertos_deinit();
 }
+static int apply_time_bytes(const uint8_t b[7]) {
+    BlePhoneTime t={b[0]|((uint16_t)b[1]<<8),b[2],b[3],b[4],b[5],b[6]};
+    if(t.year<2024 || t.year>2099 || t.month<1 || t.month>12 || t.day<1 || t.day>31 || t.hour>=24 || t.minute>=60 || t.second>=60)
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if(times) {
+        xQueueOverwrite(times,&t);
+        printf("[NATIVE] TIME SET %04u-%02u-%02u %02u:%02u:%02u\n",t.year,t.month,t.day,t.hour,t.minute,t.second);
+    }
+    return 0;
+}
+static int btn_access_cb(uint16_t conn_handle,uint16_t attr_handle,struct ble_gatt_access_ctxt *ctxt,void *arg) {
+    (void)conn_handle;(void)attr_handle;(void)arg;
+    uint16_t len=ctxt->om?OS_MBUF_PKTLEN(ctxt->om):0;
+    if(ctxt->op!=BLE_GATT_ACCESS_OP_WRITE_CHR || len<1)return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    uint8_t v=0;
+    if(os_mbuf_copydata(ctxt->om,0,1,&v)!=0)return BLE_ATT_ERR_UNLIKELY;
+    if(v=='T' && len>=8) {
+        uint8_t b[7];
+        if(os_mbuf_copydata(ctxt->om,1,7,b)!=0)return BLE_ATT_ERR_UNLIKELY;
+        return apply_time_bytes(b);
+    }
+    if(v=='E' && len>=3) {
+        char buf[24]={0};
+        uint16_t n=len-2;if(n>=sizeof(buf))n=sizeof(buf)-1;
+        uint8_t sep=0;
+        if(os_mbuf_copydata(ctxt->om,1,1,&sep)==0 && sep==':' && os_mbuf_copydata(ctxt->om,2,n,buf)==0) {
+            if(robo_q){xQueueSend(robo_q,buf,0);printf("[NATIVE] ROBO=%s\n",buf);}
+            return 0;
+        }
+    }
+    uint8_t btn=0;
+    if(v==1 || v=='1' || v=='L' || v=='l')btn=1;
+    else if(v==2 || v=='2' || v=='S' || v=='s')btn=2;
+    else if(v==3 || v=='3' || v=='R' || v=='r')btn=3;
+    else if(v==4 || v=='4' || v=='B' || v=='b')btn=4;
+    if(btn && buttons_q){xQueueSend(buttons_q,&btn,0);printf("[NATIVE] BTN=%u\n",btn);}
+    return 0;
+}
+static int time_access_cb(uint16_t conn_handle,uint16_t attr_handle,struct ble_gatt_access_ctxt *ctxt,void *arg) {
+    (void)conn_handle;(void)attr_handle;(void)arg;
+    if(ctxt->op!=BLE_GATT_ACCESS_OP_WRITE_CHR || !ctxt->om || OS_MBUF_PKTLEN(ctxt->om)<7)return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    uint8_t b[7];
+    if(os_mbuf_copydata(ctxt->om,0,7,b)!=0)return BLE_ATT_ERR_UNLIKELY;
+    return apply_time_bytes(b);
+}
+static const struct ble_gatt_svc_def btn_svcs[]={
+    {
+        .type=BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid=BLE_UUID16_DECLARE(0xFFE0),
+        .characteristics=(struct ble_gatt_chr_def[]){
+            {
+                .uuid=BLE_UUID16_DECLARE(0xFFE1),
+                .access_cb=btn_access_cb,
+                .flags=BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {
+                .uuid=BLE_UUID16_DECLARE(0xFFE2),
+                .access_cb=time_access_cb,
+                .flags=BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+            },
+            {0}
+        },
+    },
+    {0}
+};
 static bool send_command(uint8_t c) {return commands && xQueueSend(commands,&c,0)==pdTRUE;}
 bool blePhoneInit(bool resetBonds) {
     if(!initialized) {
         if(!commands)commands=xQueueCreate(4,sizeof(uint8_t));
         if(!notices)notices=xQueueCreate(4,sizeof(BlePhoneNotification));
         if(!times)times=xQueueCreate(1,sizeof(BlePhoneTime));
+        if(!buttons_q)buttons_q=xQueueCreate(8,sizeof(uint8_t));
+        if(!robo_q)robo_q=xQueueCreate(8,24);
         if(!off_ack)off_ack=xSemaphoreCreateBinary();
         if(!host_done)host_done=xSemaphoreCreateBinary();
-        if(!commands || !notices || !times || !off_ack || !host_done) {status("BLE QUEUE FAILED");return false;}
-        xQueueReset(commands);xQueueReset(notices);xQueueReset(times);
+        if(!commands || !notices || !times || !buttons_q || !robo_q || !off_ack || !host_done) {status("BLE QUEUE FAILED");return false;}
+        xQueueReset(commands);xQueueReset(notices);xQueueReset(times);xQueueReset(buttons_q);xQueueReset(robo_q);
         xSemaphoreTake(off_ack,0);xSemaphoreTake(host_done,0);
         enabled=false;synced=false;clearing=false;conn=BLE_HS_CONN_HANDLE_NONE;secured_at=security_at=0;clear_client();
         esp_err_t err=esp_nimble_hci_and_controller_init();
@@ -346,7 +418,11 @@ bool blePhoneInit(bool resetBonds) {
         ble_hs_cfg.sm_io_cap=BLE_HS_IO_NO_INPUT_OUTPUT;ble_hs_cfg.sm_bonding=1;ble_hs_cfg.sm_mitm=0;ble_hs_cfg.sm_sc=1;
         ble_hs_cfg.sm_our_key_dist=BLE_SM_PAIR_KEY_DIST_ENC|BLE_SM_PAIR_KEY_DIST_ID;
         ble_hs_cfg.sm_their_key_dist=BLE_SM_PAIR_KEY_DIST_ENC|BLE_SM_PAIR_KEY_DIST_ID;
-        ble_svc_gap_init();ble_svc_gatt_init();ble_svc_gap_device_name_set(
+        ble_svc_gap_init();ble_svc_gatt_init();
+        int gatt_rc=ble_gatts_count_cfg(btn_svcs);
+        if(!gatt_rc)gatt_rc=ble_gatts_add_svcs(btn_svcs);
+        if(gatt_rc)printf("[NATIVE] BTN GATT rc=%d\n",gatt_rc);
+        ble_svc_gap_device_name_set(
 #if CONFIG_IDF_TARGET_ESP32
         "NWatch 32"
 #else
@@ -384,6 +460,13 @@ bool blePhonePaused(void) {portENTER_CRITICAL(&view_mux);bool b=view.paused;port
 void blePhonePoll(void) { /* Host owns processing; never block the OLED/input loop. */ }
 bool blePhoneTakeTime(BlePhoneTime *v) {return times && xQueueReceive(times,v,0)==pdTRUE;}
 bool blePhoneTakeNotification(BlePhoneNotification *v) {return notices && xQueueReceive(notices,v,0)==pdTRUE;}
+uint8_t blePhoneTakeButton(void) {uint8_t b=0;return (buttons_q && xQueueReceive(buttons_q,&b,0)==pdTRUE)?b:0;}
+bool blePhoneTakeRoboCmd(char *out,size_t maxLen) {
+    char buf[24];
+    if(!out || !maxLen || !robo_q || xQueueReceive(robo_q,buf,0)!=pdTRUE)return false;
+    snprintf(out,maxLen,"%s",buf);
+    return true;
+}
 bool blePhoneConnected(void) {portENTER_CRITICAL(&view_mux);bool b=view.connected;portEXIT_CRITICAL(&view_mux);return b;}
 bool blePhoneSecured(void) {portENTER_CRITICAL(&view_mux);bool b=view.secured;portEXIT_CRITICAL(&view_mux);return b;}
 bool blePhoneReady(void) {portENTER_CRITICAL(&view_mux);bool b=view.ready;portEXIT_CRITICAL(&view_mux);return b;}

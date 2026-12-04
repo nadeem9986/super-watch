@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -30,6 +31,8 @@ bool blePhonePaused();
 void blePhonePoll();
 bool blePhoneTakeTime(BlePhoneTime *value);
 bool blePhoneTakeNotification(BlePhoneNotification *value);
+uint8_t blePhoneTakeButton();
+bool blePhoneTakeRoboCmd(char *out, size_t maxLen);
 bool blePhoneConnected();
 bool blePhoneSecured();
 bool blePhoneReady();

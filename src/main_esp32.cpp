@@ -6,6 +6,7 @@
 #include <driver/gpio.h>
 #include "ble_phone.h"
 #include "ble_quiet_policy.h"
+#include "robo_eyes.h"
 
 // Classic ESP32 dev module wiring (matches the user's RoboEyes SSD1306 bus):
 // OLED SDA=GPIO21, SCL=GPIO22, DS3231 on the same I2C bus.
@@ -171,9 +172,10 @@ static Key readKey(){
   return NONE;
 }
 
-enum Screen:uint8_t{WATCH,MENU,APPS,GAMES,ALARMS,SETTINGS,DIAG,STOPWATCH,CALC,TORCH,BREAKOUT,CARDODGE,SETTIME,SLEEPSET,DISPSET,ABOUT,CONNECTION};
+enum Screen:uint8_t{WATCH,MENU,APPS,GAMES,ALARMS,SETTINGS,DIAG,STOPWATCH,CALC,TORCH,ROBOEYES,BREAKOUT,CARDODGE,SETTIME,SLEEPSET,DISPSET,ABOUT,CONNECTION};
 static Screen screen=WATCH;
-static constexpr uint8_t FACE_COUNT=11;
+static constexpr uint8_t FACE_COUNT=12;
+static RoboEyesEngine faceEyes,appEyes;
 static uint8_t cursor=0,watchface=0,brightness=1;
 static uint8_t sleepSetting=5;
 static bool invertDisplay=false,alarmOn=false,showFPS=false;
@@ -358,11 +360,8 @@ static void processBlePhone(){
 }
 
 static void updateBleQuietGuard(){
-  bool was=bleQuiet.active;
-  bool pressed=!digitalRead(BTN_LEFT)||!digitalRead(BTN_SELECT)||!digitalRead(BTN_RIGHT);
-  bleQuiet.update(bleEnabled&&bleInitSucceeded,blePhoneConnected(),blePhoneReady(),displaySleeping,pressed,millis());
-  if(bleQuiet.active&&!was){cmd(0xAE);Serial.println("[POWER] OLED QUIET - PAIR/DISCOVER (max 20s, any button cancels)");}
-  else if(was&&!bleQuiet.active){if(!displaySleeping){cmd(0xAF);sentFbValid=false;}Serial.println("[POWER] OLED QUIET END");}
+  // Keep OLED awake on USB-powered ESP32 dev module (prevents 20s blanking on Android).
+  bleQuiet.active=false;
 }
 
 static void drawBluetoothSymbol(int x,int y){
@@ -376,7 +375,7 @@ static uint32_t triangleSpinStart=0;
 static int8_t faceScrollDir=1;
 static bool faceSavePending=false;
 static uint32_t faceSaveAt=0;
-static const char*faceNames[]={"NORMAL","SCAN","ANALOG","PIXEL","MINIMAL","DATA","RAIN","MATRIX","CLOCK","BIGTIME","CUBE"};
+static const char*faceNames[]={"NORMAL","SCAN","ANALOG","PIXEL","MINIMAL","DATA","RAIN","MATRIX","CLOCK","BIGTIME","CUBE","ROBOEYES"};
 static uint32_t sleepTimeoutMs();
 static void sleepCountdownLabel(char*out,size_t capacity){
   uint32_t timeout=sleepTimeoutMs();
@@ -522,11 +521,12 @@ static void drawWatch(){
   else if(watchface==7)drawMatrixFace(h,m,s);
   else if(watchface==8)drawNumberedAnalog(h,m,s);
   else if(watchface==9)drawBigPixelTime(h,m);
-  else drawCubeFace(h,m);
+  else if(watchface==10)drawCubeFace(h,m);
+  else faceEyes.update();
   drawFaceSelector();
 }
 static const char*mainItems[]={"SETTINGS","STOPWATCH","GAMES","ALARMS","CONNECT","APPS","EXIT"};
-static const char*appItems[]={"STOPWATCH","CALCULATOR","TORCH"};
+static const char*appItems[]={"STOPWATCH","CALCULATOR","TORCH","ROBO EYES"};
 static const char*gameItems[]={"BREAKOUT","CAR DODGE"};
 static const char*settingItems[]={"TIME & DATE","SLEEP","DIAGNOSTICS","DISPLAY","BACK"};
 static const char*displayItems[]={"BRIGHTNESS","INVERT","FPS","BACK"};
@@ -590,6 +590,10 @@ static void drawOriginalMain(){
   originalCenter(mainItems[cursor],56);
 }
 
+static void drawRoboEyesIcon(int x,int y){
+  rect(x+3,y+8,11,16);rect(x+18,y+8,11,16);
+  rect(x+5,y+10,7,12,true);rect(x+20,y+10,7,12,true);
+}
 static int appsCarouselX=64;
 static void drawOriginalApps(){
   const uint8_t*icons[]={menu_stopwatch,menu_calc,menu_torch};
@@ -604,9 +608,9 @@ static void drawOriginalApps(){
     appsCarouselX+=distance>0?step:-step;
   }
   bool intro=iconMenuIntroActive();int x=appsCarouselX-16;
-  for(int i=0;i<3;i++,x+=48){
-    if(intro)x=iconMenuIntroX(i,3);
-    if(x>-32&&x<128)originalBitmap(x,curvedIconY(x),icons[i],32,32);
+  for(int i=0;i<4;i++,x+=48){
+    if(intro)x=iconMenuIntroX(i,4);
+    if(x>-32&&x<128){if(i==3)drawRoboEyesIcon(x,curvedIconY(x));else originalBitmap(x,curvedIconY(x),icons[i],32,32);}
   }
   originalCenter(appItems[cursor],56);
 }
@@ -870,7 +874,7 @@ static void handle(Key k){
     if(screen!=WATCH)goBack();return;
   }
   static const Screen mainTargets[]={SETTINGS,STOPWATCH,GAMES,ALARMS,CONNECTION,APPS,WATCH};
-  static const Screen appTargets[]={STOPWATCH,CALC,TORCH};
+  static const Screen appTargets[]={STOPWATCH,CALC,TORCH,ROBOEYES};
   static const Screen gameTargets[]={BREAKOUT,CARDODGE};
   if(screen==WATCH){
     if(k==LEFT||k==RIGHT){
@@ -880,7 +884,13 @@ static void handle(Key k){
     else{screen=MENU;cursor=0;if(faceSavePending){saveConfig();faceSavePending=false;}}
   }
   else if(screen==MENU)listKey(k,7,WATCH,mainTargets);
-  else if(screen==APPS){if(k==SELECT&&cursor==2){torchStrobe=0;torchOn=true;}listKey(k,3,MENU,appTargets);if(screen==TORCH)forceTorchBrightness();}
+  else if(screen==APPS){if(k==SELECT&&cursor==2){torchStrobe=0;torchOn=true;}listKey(k,4,MENU,appTargets);if(screen==TORCH)forceTorchBrightness();}
+  else if(screen==ROBOEYES){
+    static uint8_t animIdx=0;
+    if(k==LEFT)appEyes.setMood(RoboMood((uint8_t(appEyes.mood)+3)%4));
+    else if(k==RIGHT)appEyes.setMood(RoboMood((uint8_t(appEyes.mood)+1)%4));
+    else if(k==SELECT){if(animIdx==0)appEyes.blink();else if(animIdx==1)appEyes.animLaugh();else appEyes.animConfused();animIdx=(animIdx+1)%3;}
+  }
   else if(screen==GAMES)listKey(k,2,MENU,gameTargets);
   else if(screen==SETTINGS){
     if(k==LEFT)cursor=(cursor+4)%5;else if(k==RIGHT)cursor=(cursor+1)%5;else if(k==SELECT){
@@ -941,7 +951,7 @@ static void handle(Key k){
 static void render(){
   clear();
   if(notificationVisible)drawBluetoothNotification();
-  else if(screen==WATCH)drawWatch();else if(screen==MENU)drawOriginalMain();else if(screen==APPS)drawOriginalApps();else if(screen==GAMES)drawOriginalStringList("GAMES",gameItems,2);else if(screen==SETTINGS)drawOriginalSettings();else if(screen==ALARMS)drawAlarm();else if(screen==DIAG)drawDiag();else if(screen==STOPWATCH)drawStopwatch();else if(screen==CALC)drawCalc();else if(screen==TORCH)drawTorch();else if(screen==BREAKOUT)drawBreakout();else if(screen==CARDODGE)drawCar();else if(screen==SETTIME)drawSetTime();else if(screen==SLEEPSET)drawSleepSelector();else if(screen==DISPSET)drawVideoDisplay();else if(screen==ABOUT)drawAbout();else if(screen==CONNECTION)drawConnection();
+  else if(screen==WATCH)drawWatch();else if(screen==MENU)drawOriginalMain();else if(screen==APPS)drawOriginalApps();else if(screen==GAMES)drawOriginalStringList("GAMES",gameItems,2);else if(screen==SETTINGS)drawOriginalSettings();else if(screen==ALARMS)drawAlarm();else if(screen==DIAG)drawDiag();else if(screen==STOPWATCH)drawStopwatch();else if(screen==CALC)drawCalc();else if(screen==TORCH)drawTorch();else if(screen==ROBOEYES)appEyes.update();else if(screen==BREAKOUT)drawBreakout();else if(screen==CARDODGE)drawCar();else if(screen==SETTIME)drawSetTime();else if(screen==SLEEPSET)drawSleepSelector();else if(screen==DISPSET)drawVideoDisplay();else if(screen==ABOUT)drawAbout();else if(screen==CONNECTION)drawConnection();
   composeTransition();flush();
 }
 
@@ -970,10 +980,10 @@ static void wipeBootScreen(){
 }
 static void showBootCredits(){
   for(uint8_t frame=0;frame<=20;frame++){
-    float t=frame/20.0f;t=t*t*(3.0f-2.0f*t);clear();originalCenter("CREDITS",0);
+    float t=frame/20.0f;t=t*t*(3.0f-2.0f*t);clear();originalCenter("SUPER WATCH",0);
     int rule=lroundf(t*54);line(64-rule,8,64+rule,8);
-    originalCenter("ORIGINAL PROJECT",12);text("ZAKKEMBLE",-72+lroundf(t*100),21,2);
-    originalCenter("ESP32-C3 REBUILD",38);text("HUY VECTOR",128-lroundf(t*104),47,2);
+    originalCenter("ESP32 DEV MODULE",12);text("NWATCH 32",-72+lroundf(t*100),21,2);
+    originalCenter("BLE + SSD1306",38);text("READY",128-lroundf(t*88),47,2);
     flush();delay(20);
   }
   delay(720);
@@ -993,6 +1003,7 @@ void setup(){
   uint32_t resetReason=uint32_t(esp_reset_reason());
   Serial.begin(115200);delay(40);Serial.printf("[BOOT] Stage 6.7.2 Native GATT + Back400 reason=%lu cpu=%uMHz heap=%u\n",(unsigned long)resetReason,getCpuFrequencyMhz(),ESP.getFreeHeap());
   pinMode(BTN_LEFT,INPUT_PULLUP);pinMode(BTN_SELECT,INPUT_PULLUP);pinMode(BTN_RIGHT,INPUT_PULLUP);
+  faceEyes.begin(px);appEyes.begin(px);
   oledInit();loadConfig();rtcInitialize();clear();flush();delay(67);
   for(uint8_t y=0;y<64;y+=4){clear();line(0,y,127,y);line(0,max(0,int(y)-3),127,max(0,int(y)-3));flush();delay(8);}
   // Expanding wireframe keeps the original energy without lighting every OLED
@@ -1014,15 +1025,23 @@ void loop(){
     bleInitAttempted=true;Serial.printf("[BLE] deferred init start heap=%u\n",ESP.getFreeHeap());delay(50);bleInitSucceeded=blePhoneInit(bleResetBonds);if(bleInitSucceeded&&bleResetBonds){prefs.putUChar("bondver",64);bleResetBonds=false;}Serial.printf("[BLE] deferred init result=%s heap=%u\n",bleInitSucceeded?"OK":"FAIL",ESP.getFreeHeap());lastInteraction=millis();sentFbValid=false;
   }
   processBlePhone();
+  char rcmd[24];
+  while(blePhoneTakeRoboCmd(rcmd,sizeof(rcmd))){
+    // Complete RoboEyes control is active ONLY inside the ROBOEYES Watch App (never on Watchface).
+    if(screen==ROBOEYES)appEyes.applyCommand(rcmd);
+  }
   updateBleQuietGuard();
   if(bootPowerGuard&&int32_t(millis()-bootPowerReleaseAt)>=0)releaseBootPowerGuard();
+  uint8_t bleBtn=blePhoneTakeButton();
   if(displaySleeping){
-    if(!digitalRead(BTN_LEFT)||!digitalRead(BTN_SELECT)||!digitalRead(BTN_RIGHT)){
+    if(bleBtn||!digitalRead(BTN_LEFT)||!digitalRead(BTN_SELECT)||!digitalRead(BTN_RIGHT)){
       wakeDisplay();uint32_t now=millis();for(uint8_t i=0;i<3;i++){buttons[i].last=digitalRead(buttons[i].pin);buttons[i].down=0;buttons[i].debounce=now;buttons[i].longFired=true;}
+      bleBtn=0;
     }
     if(displaySleeping){delay(3);return;}
   }
   Key key=readKey();
+  if(key==NONE&&bleBtn>=1&&bleBtn<=4)key=Key(bleBtn);
   if(notificationVisible&&key!=NONE){notificationVisible=false;lastInteraction=millis();key=NONE;sentFbValid=false;}
   if(key!=NONE)lastInteraction=millis();if(key!=NONE&&!iconMenuIntroActive()){
     Screen before=screen;memcpy(oldFb,fb,sizeof(fb));handle(key);
