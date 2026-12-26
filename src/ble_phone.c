@@ -257,7 +257,10 @@ static int read_cb(uint16_t h,const struct ble_gatt_error *err,struct ble_gatt_a
 static void request_attributes(void) {
     Notice n=requests[0];memmove(requests,requests+1,(--request_count)*sizeof(*requests));
     ancs_parser_begin(&parser,n.uid,n.flags,n.category);
-    uint8_t b[]={0,(uint8_t)n.uid,(uint8_t)(n.uid>>8),(uint8_t)(n.uid>>16),(uint8_t)(n.uid>>24),0,1,72,0,3,180,0};
+    /* app, title, message: the ids and the order ancs_parser.h expects, each sized to its buffer.
+     * A request without the title made the phone answer app then message, and the parser
+     * read attribute 3 where it expected the title and dropped every notification. */
+    uint8_t b[]={0,(uint8_t)n.uid,(uint8_t)(n.uid>>8),(uint8_t)(n.uid>>16),(uint8_t)(n.uid>>24),0,48,0,1,72,0,3,180,0};
     phase=ATTR_WRITE;busy=true;deadline=ms()+8000;
     int rc=ble_gattc_write_flat(conn,control,b,sizeof(b),write_cb,token());
     if(rc)retry("attributes",rc);
